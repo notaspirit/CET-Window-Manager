@@ -26,7 +26,7 @@ std::filesystem::path GetExeDir()
 }
 
 void GetWindowLayout(RED4ext::IScriptable* aContext, RED4ext::CStackFrame* aFrame, RED4ext::CString* aOut,
-               int64_t a4)
+               const RED4ext::rtti::IType* aResultType)
 {
     aFrame->code++;
     std::string layoutIniPath;
