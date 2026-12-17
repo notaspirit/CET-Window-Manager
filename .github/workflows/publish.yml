@@ -1,0 +1,225 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'New version (semver, e.g. 2.1.3)'
+        required: true
+        type: string
+      changelog:
+        description: 'Changelog for this release (Markdown)'
+        required: true
+        type: string
+      publish_nexus:
+        description: 'Upload the release to NexusMods'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Bump, build and release
+    runs-on: windows-latest
+
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      zip_name: ${{ steps.meta.outputs.zip_name }}
+
+    env:
+      INPUT_VERSION: ${{ inputs.version }}
+      INPUT_CHANGELOG: ${{ inputs.changelog }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Validate input and prepare release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -ne 'branch') {
+            throw 'The Release workflow must be run from a branch.'
+          }
+
+          $version = $env:INPUT_VERSION
+          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "Invalid version '$version'. Expected semver in X.Y.Z form (e.g. 2.1.3)."
+          }
+
+          if (-not ($env:INPUT_CHANGELOG.Trim())) {
+            throw 'Changelog must not be empty.'
+          }
+
+          if (git rev-parse -q --verify "refs/tags/v$version") {
+            throw "Tag v$version already exists. Refusing to release the same version twice."
+          }
+
+          $parts = $version.Split('.')
+          $zipName = "CET_Window_Manager_$($version.Replace('.', '-')).zip"
+
+          "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+          "RELEASE_PARTS=$($parts -join ',')" >> $env:GITHUB_ENV
+          "RELEASE_TAG=v$version" >> $env:GITHUB_ENV
+          "RELEASE_ZIP_NAME=$zipName" >> $env:GITHUB_ENV
+          "RELEASE_ZIP_PATH=$env:GITHUB_WORKSPACE\$zipName" >> $env:GITHUB_ENV
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+
+          # rev-parse exits 1 when the tag is missing, which would fail the step
+          $global:LASTEXITCODE = 0
+
+      - name: Validate NexusMods settings
+        if: ${{ inputs.publish_nexus }}
+        shell: pwsh
+        env:
+          NEXUS_API_KEY: ${{ secrets.NEXUSMODS_API_KEY }}
+        run: |
+          if (-not $env:NEXUS_API_KEY) {
+            throw 'Secret NEXUSMODS_API_KEY is required to publish to NexusMods.'
+          }
+
+      - name: Bump version in Main.cpp and CET init.lua
+        shell: pwsh
+        run: |
+          $major, $minor, $patch = $env:RELEASE_PARTS.Split(',')
+          $mainCpp = 'src/Red4Ext/src/Main.cpp'
+          $initLua = 'src/CET/bin/x64/plugins/cyber_engine_tweaks/mods/Window Manager/init.lua'
+
+          $mainPattern = 'aInfo->version\s*=\s*RED4EXT_V1_SEMVER\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\)\s*;'
+          $mainContent = Get-Content -Raw -LiteralPath $mainCpp
+          if ($mainContent -notmatch $mainPattern) {
+            throw "Could not find the RED4EXT_V1_SEMVER version line in $mainCpp."
+          }
+          $mainUpdated = $mainContent -replace $mainPattern, "aInfo->version = RED4EXT_V1_SEMVER($major, $minor, $patch);"
+          Set-Content -NoNewline -LiteralPath $mainCpp -Value $mainUpdated
+
+          $initPattern = '(?m)^(\s*version\s*=\s*")[^"]+("\s*,)'
+          $initContent = Get-Content -Raw -LiteralPath $initLua
+          if ($initContent -notmatch $initPattern) {
+            throw "Could not find the version field in $initLua."
+          }
+          $initUpdated = $initContent -replace $initPattern, "`${1}$env:RELEASE_VERSION`${2}"
+          Set-Content -NoNewline -LiteralPath $initLua -Value $initUpdated
+
+          git diff -- $mainCpp $initLua
+
+      - name: Write CHANGELOG.md
+        shell: pwsh
+        run: |
+          $entry = "## [$env:RELEASE_VERSION] - $(Get-Date -Format 'yyyy-MM-dd')`n`n$($env:INPUT_CHANGELOG.Trim())`n`n"
+
+          Set-Content -NoNewline -LiteralPath 'release-notes.md' -Value $entry
+
+          $existing = ''
+          if (Test-Path -LiteralPath 'CHANGELOG.md') {
+            $existing = [string](Get-Content -Raw -LiteralPath 'CHANGELOG.md')
+          }
+
+          # Keep a top-level "# Changelog" heading above the new entry
+          $header = ''
+          if ($existing -match '\A# [^\r\n]*(\r?\n)*') {
+            $header = $Matches[0].TrimEnd() + "`n`n"
+            $existing = $existing.Substring($Matches[0].Length)
+          }
+
+          Set-Content -NoNewline -LiteralPath 'CHANGELOG.md' -Value ($header + $entry + $existing)
+
+          Get-Content -LiteralPath 'CHANGELOG.md' -TotalCount 20
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
+
+      - name: Build RED4ext plugin (Release)
+        working-directory: src/Red4Ext
+        shell: pwsh
+        run: MSBuild.exe REDCetWM.sln -v:minimal -m -property:Configuration=Release -property:Platform=x64
+
+      - name: Package mod archive
+        shell: pwsh
+        run: |
+          $staging = Join-Path $env:RUNNER_TEMP 'cetwm-release'
+          if (Test-Path -LiteralPath $staging) {
+            Remove-Item -Recurse -Force -LiteralPath $staging
+          }
+
+          $cetSource = 'src/CET/bin/x64/plugins/cyber_engine_tweaks/mods/Window Manager'
+          $cetTarget = Join-Path $staging 'bin/x64/plugins/cyber_engine_tweaks/mods/Window Manager'
+          New-Item -ItemType Directory -Force -Path $cetTarget | Out-Null
+          Copy-Item -Recurse -Force -Path (Join-Path $cetSource '*') -Destination $cetTarget
+
+          $red4extTarget = Join-Path $staging 'red4ext/plugins/CET Window Manager'
+          New-Item -ItemType Directory -Force -Path $red4extTarget | Out-Null
+          Copy-Item -Force -LiteralPath 'src/Red4Ext/build/release/bin/REDCetWM.dll' -Destination $red4extTarget
+
+          Compress-Archive -Path (Join-Path $staging '*') -DestinationPath $env:RELEASE_ZIP_PATH -CompressionLevel Optimal
+
+          Get-Item -LiteralPath $env:RELEASE_ZIP_PATH | Select-Object FullName, Length
+
+      - name: Upload archive for the NexusMods job
+        if: ${{ inputs.publish_nexus }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-zip
+          path: ${{ env.RELEASE_ZIP_PATH }}
+          if-no-files-found: error
+
+      # Nothing is pushed until the build and packaging have succeeded
+      - name: Commit, tag and push
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add 'src/Red4Ext/src/Main.cpp' 'src/CET/bin/x64/plugins/cyber_engine_tweaks/mods/Window Manager/init.lua' 'CHANGELOG.md'
+          git commit -m "chore: release $env:RELEASE_TAG"
+          git tag $env:RELEASE_TAG
+          git push --atomic origin "HEAD:refs/heads/$env:GITHUB_REF_NAME" "refs/tags/$env:RELEASE_TAG"
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_VERSION }}
+          body_path: release-notes.md
+          files: ${{ env.RELEASE_ZIP_PATH }}
+          generate_release_notes: false
+          fail_on_unmatched_files: true
+
+  nexus:
+    name: Upload to NexusMods
+    needs: release
+    if: ${{ inputs.publish_nexus }}
+    runs-on: ubuntu-latest
+    permissions: {}
+
+    steps:
+      - name: Download release archive
+        uses: actions/download-artifact@v8
+        with:
+          name: release-zip
+
+      - name: Upload to NexusMods
+        uses: Nexus-Mods/upload-action@v1.0.0-beta.11
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: '2825371'
+          filename: ${{ needs.release.outputs.zip_name }}
+          version: ${{ needs.release.outputs.version }}
+          display_name: CET Window Manager ${{ needs.release.outputs.version }}
+          description: CET Window Manager ${{ needs.release.outputs.version }}
+          category: main
+          mod_id: '14315126016016'
+          changelog: ${{ inputs.changelog }}
+          update_mod_version: true

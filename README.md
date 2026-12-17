@@ -11,3 +11,14 @@
 ### Mirrors
 
 This mod is also available on [NexusMods](https://www.nexusmods.com/cyberpunk2077/mods/18448?tab=description)
+
+## Releasing
+
+Releases are handled by the `Release` workflow (`.github/workflows/publish.yml`).
+
+To release, run **Actions → Release → Run workflow** and provide:
+
+- `version`: strict semver in `X.Y.Z` form, e.g. `2.1.3`.
+- `changelog`: Markdown release notes.
+
+The workflow bumps `Main.cpp` and the CET `init.lua`, prepends `CHANGELOG.md`, commits and tags the changes, builds the RED4ext plugin, packages the mod archive, creates a GitHub release, and uploads the archive to NexusMods.
